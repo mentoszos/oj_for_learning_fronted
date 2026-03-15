@@ -1,6 +1,12 @@
+// export default {
+//     plugins: {
+//         tailwindcss: {},
+//         autoprefixer: {},
+//     },
+// }
 export default {
-    plugins: {
-        "@tailwindcss/postcss": {}, // 必须改成这个
-        autoprefixer: {},
-    },
+  plugins: {
+    "@tailwindcss/postcss": {}, // 必须改成这个
+    autoprefixer: {},
+  },
 }

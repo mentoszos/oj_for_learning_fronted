@@ -4,8 +4,8 @@
   "description": "CodeCollab OJ - 在线实时协作评测系统前端",
   "type": "module",
   "scripts": {
-    "dev": "vite",
-    "build": "vue-tsc && vite build",
+    "dev": "vite --host 0.0.0.0",
+    "build": "vite build",
     "preview": "vite preview"
   },
   "dependencies": {

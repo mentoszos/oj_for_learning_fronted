@@ -12,6 +12,9 @@
             <a-button type="primary" @click="showRoomDialog = true">
               创建协作房间
             </a-button>
+            <a-button @click="showJoinRoomDialog = true">
+              加入房间
+            </a-button>
           </a-space>
         </div>
       </a-layout-header>
@@ -181,6 +184,14 @@
         </a-form-item>
       </a-form>
     </a-modal>
+
+    <a-modal v-model:visible="showJoinRoomDialog" title="加入房间" @ok="joinRoom">
+      <a-form :model="joinRoomForm">
+        <a-form-item label="房间名称">
+          <a-input v-model="joinRoomForm.name" placeholder="输入房间名称" />
+        </a-form-item>
+      </a-form>
+    </a-modal>
   </div>
 </template>
 
@@ -189,7 +200,7 @@ import { ref, computed, onMounted, watch, nextTick, onBeforeUnmount } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { IconArrowLeft } from '@arco-design/web-vue/es/icon'
 import CodeEditor from '@/components/CodeEditor.vue'
-import { problemApi, aiApi, type Problem, type SubmitResult, type QuestionVO, type QuestionInfo, type CheckPoint } from '@/utils/api'
+import { problemApi, aiApi, authApi, API_BASE_URL, type Problem, type SubmitResult, type QuestionVO, type QuestionInfo, type CheckPoint } from '@/utils/api'
 import { useUserStore } from '@/stores/user'
 import { marked } from 'marked'
 
@@ -254,6 +265,8 @@ const isJudging = ref(false) // 是否正在判题
 const aiResponse = ref('')
 const showRoomDialog = ref(false)
 const roomForm = ref({ name: '' })
+const showJoinRoomDialog = ref(false)
+const joinRoomForm = ref({ name: '' })
 
 // 运行代码相关
 const running = ref(false)
@@ -263,7 +276,6 @@ const debugInput = ref('')
 const debugOutput = ref('')
 const debugError = ref('')
 const debugResult = ref<{ time: number; memory: number } | null>(null)
-const currentSubmissionId = ref<number | null>(null)
 let eventSource: EventSource | null = null
 
 // 拖拽相关
@@ -468,7 +480,41 @@ const mockProblems: Record<number, Problem> = {
 }
 
 onMounted(async () => {
-  const problemId = Number(route.params.id)
+  setupSSE()
+
+  // 确保用户信息已加载，防止 userId 默认为 1 导致鉴权(401)问题
+  if (!userStore.user) {
+    try {
+      const res = await authApi.getInfo()
+      userStore.setUser(res.data)
+    } catch (e) {
+      console.warn('获取用户信息失败:', e)
+      // 如果获取失败，可能真的需要重新登录
+    }
+  }
+
+  // 优先从路由参数获取题目 ID，其次兼容 query 参数
+  const rawProblemId = (route.params.id as string | undefined) ?? (route.query.problemId as string | undefined)
+  const problemId = rawProblemId ? Number(rawProblemId) : NaN
+  
+  // 验证 problemId 是否存在且有效
+  if (!rawProblemId || !problemId || isNaN(problemId)) {
+    console.error('无效的题目ID:', route.params.id, route.query.problemId)
+    problem.value = {
+      id: 0,
+      title: '题目加载失败',
+      content: '## 错误\\n\\n无效的题目ID，请检查URL参数',
+      tags: [],
+      submitNum: 0,
+      acceptedNum: 0,
+      judgeConfig: {
+        timeLimit: 1000,
+        memoryLimit: 256
+      }
+    }
+    return
+  }
+  
   try {
     // 获取题目基本信息
     const res = await problemApi.getProblem(problemId)
@@ -507,13 +553,13 @@ onMounted(async () => {
       // 如果没有对应的Mock数据，使用默认数据
       problem.value = {
         id: problemId,
-        title: `题目 ${problemId}`,
+        title: `题目 ${route.query.problemId}`,
         content: '## 题目描述\n\n这是题目的描述内容...',
         tags: ['算法'],
         submitNum: 0,
         acceptedNum: 0,
         judgeConfig: {
-          timeLimit: 1000,
+          timeLimit: 1000, // 默认值
           memoryLimit: 256
         }
       }
@@ -525,10 +571,6 @@ const handleCursorChange = () => {
   // 可以在这里处理光标变化，用于协作功能
 }
 
-onMounted(() => {
-  setupSSE()
-})
-
 onBeforeUnmount(() => {
   if (eventSource) {
     eventSource.close()
@@ -536,53 +578,84 @@ onBeforeUnmount(() => {
   }
 })
 
+// 解析并应用 SSE 推送的判题结果（兼容 event: judge_result 或 默认 message，以及 { data: {...} } 包装）
+function applyJudgeResult(rawData: string) {
+  try {
+    const parsed = JSON.parse(rawData)
+    const resultVO = parsed?.data != null ? parsed.data : parsed
+
+    if (resultVO == null || (typeof resultVO.status !== 'number' && resultVO.judgeInfo == null && resultVO.submitStatus == null)) {
+      return false
+    }
+
+    const status = resultVO.status ?? 3
+    submitResult.value = {
+      status,
+      submitStatus: resultVO.submitStatus,
+      errMsg: resultVO.errMsg,
+      judgeInfo: resultVO.judgeInfo
+        ? {
+            time: resultVO.judgeInfo.checkPoints?.[0]?.time ?? 0,
+            memory: resultVO.judgeInfo.checkPoints?.[0]?.memory ?? 0,
+            message:
+              resultVO.judgeInfo.totalPass != null
+                ? `通过 ${resultVO.judgeInfo.totalPass}/${resultVO.judgeInfo.total} 个测试用例`
+                : '',
+            checkPoints: resultVO.judgeInfo.checkPoints,
+            totalPass: resultVO.judgeInfo.totalPass,
+            total: resultVO.judgeInfo.total
+          }
+        : undefined
+    }
+
+    if (status === 2 || status === 3) {
+      isJudging.value = false
+    }
+    return true
+  } catch (e) {
+    console.error('解析判题结果失败:', e)
+    submitResult.value = { status: 3, errMsg: '解析评测结果失败: ' + (e as Error).message }
+    isJudging.value = false
+    return true
+  }
+}
+
 const setupSSE = () => {
-  // 后端接口为 /api/sse
-  const url = `http://localhost:8802/api/sse`
+  // 连接时机：onMounted 第一行，此时 localStorage 已有 token（路由守卫已放行）
+  // EventSource 不能带 Authorization 头，UserHolder 会空；必须把 token 放 URL，后端从 query 解析 userId
+  const token = localStorage.getItem('token')
+  const url = token ? `${API_BASE_URL}/sse?token=${encodeURIComponent(token)}` : `${API_BASE_URL}/sse`
+  if (!token) console.warn('SSE: 无 token，后端无法解析 userId')
   console.log('Connecting to SSE:', url)
-  
+
   eventSource = new EventSource(url)
-  
+
   eventSource.onopen = () => {
     console.log('SSE连接成功')
   }
-  
-  eventSource.onerror = (error) => {
-    console.error('SSE连接错误:', error)
-    // EventSource 会自动重连
-  }
-  
-  // 监听 judge_result 事件
-  eventSource.addEventListener('judge_result', (event) => {
-    try {
-      console.log('收到评测结果:', event.data)
-      const resultVO = JSON.parse(event.data)
 
-      // 如果有 currentSubmissionId，可以校验一下是否匹配 (可选)
-      // if (currentSubmissionId.value && resultVO.id !== currentSubmissionId.value) return 
-      
-      // 更新结果
-      submitResult.value = {
-        status: resultVO.status,
-        submitStatus: resultVO.submitStatus,
-        errMsg: resultVO.errMsg,
-        judgeInfo: resultVO.judgeInfo ? {
-          time: resultVO.judgeInfo.checkPoints?.[0]?.time || 0,
-          memory: resultVO.judgeInfo.checkPoints?.[0]?.memory || 0,
-          message: resultVO.judgeInfo.totalPass !== undefined 
-            ? `通过 ${resultVO.judgeInfo.totalPass}/${resultVO.judgeInfo.total} 个测试用例`
-            : '',
-          checkPoints: resultVO.judgeInfo.checkPoints,
-          totalPass: resultVO.judgeInfo.totalPass,
-          total: resultVO.judgeInfo.total
-        } : undefined
+  eventSource.onerror = (e) => {
+    console.error('SSE连接错误:', e)
+  }
+
+  const onJudgeData = (event: MessageEvent) => {
+    console.log('SSE 收到:', event.type, event.data)
+    applyJudgeResult(event.data)
+  }
+
+  // 后端发 event: judge_result 时
+  eventSource.addEventListener('judge_result', onJudgeData)
+  // 后端未设置 event 时走默认 message 事件（仅当像判题结果时才应用，避免误处理心跳等）
+  eventSource.addEventListener('message', (event) => {
+    console.log('SSE message(默认):', event.data)
+    try {
+      const p = JSON.parse(event.data)
+      const obj = p?.data != null ? p.data : p
+      if (obj && (typeof obj.status === 'number' || obj.judgeInfo != null || obj.submitStatus != null)) {
+        applyJudgeResult(event.data)
       }
-      
-      // 停止 loading
-      isJudging.value = false
-      
-    } catch (e) {
-      console.error('解析评测结果失败:', e)
+    } catch {
+      // 非 JSON 或非判题结果，忽略
     }
   })
 }
@@ -670,35 +743,20 @@ const handleSubmit = async () => {
   leftTabKey.value = 'submission'
   
   try {
-    // 提交代码，获取 submissionId
-    const res = await problemApi.submitCode(problem.value.id, code.value, language.value)
-    const resultVO = res.data
-    // 获取提交ID
-    const submissionId = resultVO.id
-    console.log('Submission ID:', submissionId)
-    
-    // 存储当前提交ID，以便 SSE 能够识别
-    currentSubmissionId.value = submissionId
-    // 提交成功，等待 SSE 推送结果
-    // 这里不需要做任何额外操作，因为 setupSSE 已经在监听了
-
+    // 提交代码，后续判题结果由 SSE 的 judge_result 事件推送
+    await problemApi.submitCode(problem.value.id, code.value, language.value)
+    // 不轮询，只等待 SSE 推送 judge_result；isJudging 由 setupSSE 里收到 status 2/3 时关闭
   } catch (error) {
     console.error('提交失败:', error)
-    // 提交本身失败，停止 loading
     isJudging.value = false
-    // 可以显示一个错误提示，这里暂时利用 debugOutput 或者 alert
-    // 但因为界面上是通过 submitResult 来展示错误的，这里可能需要构造一个错误的 result
     submitResult.value = {
-        status: 3, // 失败
-        errMsg: '提交请求失败，请重试'
+      status: 3,
+      errMsg: '提交请求失败，请重试'
     }
   } finally {
     submitting.value = false
   }
 }
-
-
-
 
 
 const handleAIDiagnosis = async () => {
@@ -742,7 +800,8 @@ const getStatusTextBySubmitStatus = (submitStatus: string) => {
     'MLE': '内存超限',
     'RE': '运行错误',
     'CE': '编译错误',
-    'OLE': '输出超限'
+    'OLE': '输出超限',
+    'ERROR': '系统错误/运行异常'
   }
   return statusMap[submitStatus] || '未知状态'
 }
@@ -832,9 +891,21 @@ const getResultDescription = () => {
 }
 
 const createRoom = () => {
-  if (!roomForm.value.name) return
-  const roomId = Date.now().toString()
-  router.push(`/room/${roomId}?problemId=${problem.value?.id}`)
+  if (!roomForm.value.name || !problem.value?.id) {
+    console.error('创建房间失败：房间名或题目ID无效', roomForm.value.name, problem.value?.id)
+    return
+  }
+  const roomId = roomForm.value.name
+  router.push(`/room/${roomId}?problemId=${problem.value.id}`)
+}
+
+const joinRoom = () => {
+  if (!joinRoomForm.value.name || !problem.value?.id) {
+    console.error('加入房间失败：房间名或题目ID无效', joinRoomForm.value.name, problem.value?.id)
+    return
+  }
+  const roomId = joinRoomForm.value.name
+  router.push(`/room/${roomId}?problemId=${problem.value.id}`)
 }
 
 onBeforeUnmount(() => {
@@ -1009,15 +1080,7 @@ onBeforeUnmount(() => {
   position: relative;
 }
 
-.judging-panel {
-  padding: 24px;
-  background: #fafafa;
-  border-top: 1px solid #e5e5e5;
-  min-height: 120px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
+
 
 .judging-content {
   text-align: center;

@@ -1,7 +1,11 @@
 import axios from 'axios'
 
+// 导出 API 基础 URL，供其他模块使用（例如 SSE）
+// 从环境变量读取，开发环境用 .env.development，生产环境用 .env.production
+export const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8802/api'
+
 const api = axios.create({
-  baseURL: 'http://localhost:8802/api',
+  baseURL: API_BASE_URL,
   timeout: 10000
 })
 
@@ -28,9 +32,7 @@ api.interceptors.response.use(
     if (error.response) {
       switch (error.response.status) {
         case 401:
-          // 调试：打印具体的鉴权失败信息
-          console.error('鉴权失败(401):', error.response.data)
-          // 清除 Token 并跳转登录页
+          console.error('鉴权失败(401):', error.config?.method, error.config?.url, error.response?.data)
           localStorage.removeItem('token')
           window.location.href = '/login'
           break
@@ -193,15 +195,6 @@ export const problemApi = {
       code,
       submitLanguageType: language,
       input: input || ''
-    }).then(res => ({
-      ...res,
-      data: res.data.data
-    })),
-
-  // 查询提交记录（需要 questionId 和 userId）
-  getSubmitResult: (questionId: number, userId: number) =>
-    api.get<BaseResponse<SubmitResultVO>>('/submission/newest', {
-      params: { questionId, userId }
     }).then(res => ({
       ...res,
       data: res.data.data

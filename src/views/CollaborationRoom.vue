@@ -39,16 +39,26 @@
               </a-space>
             </div>
             <CodeEditor
+              ref="codeEditorRef"
               v-model="code"
               :language="language"
+              :room-id="roomId"
+              :user-id="userStore.user?.id || 1"
+              :collaborative="true"
               @cursor-change="handleCursorChange"
+              @editor-ready="handleEditorReady"
             />
             <div v-if="submitResult" class="result-panel">
               <a-alert
-                :type="submitResult.status === 2 ? 'success' : 'error'"
-                :message="getStatusText(submitResult.status)"
-                :description="submitResult.judgeInfo?.message"
-              />
+                :type="getResultAlertType()"
+                :message="getStatusText(submitResult.status, submitResult.submitStatus)"
+                :description="getResultDescription()"
+              >
+                <template v-if="submitResult.errMsg">
+                  <a-divider orientation="left">错误信息</a-divider>
+                  <pre style="white-space: pre-wrap; word-wrap: break-word;">{{ submitResult.errMsg }}</pre>
+                </template>
+              </a-alert>
             </div>
           </a-layout-content>
         </a-layout>
@@ -58,46 +68,79 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
+import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import { useRoute } from 'vue-router'
 import { IconArrowLeft } from '@arco-design/web-vue/es/icon'
 import CodeEditor from '@/components/CodeEditor.vue'
-import { problemApi, type Problem, type SubmitResult, type QuestionVO, type QuestionInfo } from '@/utils/api'
-import { wsService } from '@/utils/websocket'
+import { problemApi, API_BASE_URL, type Problem, type SubmitResult, type QuestionVO, type QuestionInfo } from '@/utils/api'
 import { useUserStore } from '@/stores/user'
 import { marked } from 'marked'
-import { debounce } from 'lodash-es'
 
 const route = useRoute()
 const userStore = useUserStore()
 
 const roomId = ref(route.params.roomId as string)
 const problem = ref<Problem | null>(null)
-const code = ref(`public class Main {
+
+// 不同语言的默认代码模板（与 Problem.vue 一致）
+const defaultCodeTemplates: Record<string, string> = {
+  java: `import java.util.*;
+
+public class Main {
     public static void main(String[] args) {
         Scanner scanner = new Scanner(System.in);
-        //int a = scanner.nextInt();
-        //int b = scanner.nextInt();
-        //System.out.println(a + b);
+        int a = scanner.nextInt();
+        int b = scanner.nextInt();
+        System.out.println(a + b);
         // 在这里编写你的代码
     }
-}`)
+}`,
+  cpp: `#include <iostream>
+#include <vector>
+#include <string>
+#include <algorithm>
+using namespace std;
+
+int main() {
+    // 在这里编写你的代码
+    return 0;
+}`,
+  python: `# 在这里编写你的代码
+import sys
+
+def main():
+    # 读取输入
+    # data = sys.stdin.read().split()
+    pass
+
+if __name__ == '__main__':
+    main()`
+}
+
+const code = ref(defaultCodeTemplates.java)
 const language = ref('java')
+
+// 监听语言变化，更新默认代码（仅在代码为空或为默认模板时）
+watch(language, (newLang) => {
+  const currentCode = code.value.trim()
+  const currentTemplate = defaultCodeTemplates[language.value]?.trim() || ''
+  if (!currentCode || currentCode === currentTemplate) {
+    code.value = defaultCodeTemplates[newLang] || ''
+  }
+})
 const submitting = ref(false)
 const submitResult = ref<SubmitResult | null>(null)
 const onlineUsers = ref<Array<{ id: number; username: string }>>([])
+const codeEditorRef = ref<InstanceType<typeof CodeEditor> | null>(null)
+let eventSource: EventSource | null = null
 
 const renderedContent = computed(() => {
   if (!problem.value?.content) return ''
   return marked(problem.value.content)
 })
 
-// 防抖处理代码变化
-const debouncedEmitCodeChange = debounce((code: string, cursor: any) => {
-  wsService.emitCodeChange(code, cursor)
-}, 300)
-
 onMounted(async () => {
+  setupSSE()
   const problemId = route.query.problemId as string
   if (problemId) {
     try {
@@ -134,40 +177,97 @@ onMounted(async () => {
     }
   }
 
-  // 连接WebSocket
-  const userId = userStore.user?.id || 1
-  wsService.connect(roomId.value, userId)
-
-  // 监听代码变化
-  wsService.onCodeChange((data) => {
-    if (data.userId !== userId) {
-      code.value = data.code
-    }
-  })
-
-  // 监听用户加入
-  wsService.onUserJoin((data) => {
-    if (!onlineUsers.value.find(u => u.id === data.userId)) {
-      onlineUsers.value.push({
-        id: data.userId,
-        username: data.username
-      })
-    }
-  })
-
-  // 监听用户离开
-  wsService.onUserLeave((data) => {
-    onlineUsers.value = onlineUsers.value.filter(u => u.id !== data.userId)
-  })
+  // 协同编辑功能已集成到 CodeEditor 组件中
+  // WebSocket 连接和代码同步由 CodeEditor 组件自动处理
+  // 如果需要监听用户加入/离开事件，可以通过 editor-ready 事件获取管理器实例
 })
 
-watch(code, (newCode) => {
-  // 发送代码变化（防抖）
-  debouncedEmitCodeChange(newCode, { lineNumber: 1, column: 1 })
-})
+const setupSSE = () => {
+  // EventSource 不能带 Authorization 头，从请求参数传 token，后端从 query 解析 userId
+  const token = localStorage.getItem('token')
+  const url = token ? `${API_BASE_URL}/sse?token=${encodeURIComponent(token)}` : `${API_BASE_URL}/sse`
+  if (!token) console.warn('SSE: 无 token，判题结果可能收不到')
+  console.log('Connecting to SSE:', url)
+  
+  eventSource = new EventSource(url)
+  
+  eventSource.onopen = () => {
+    console.log('SSE连接成功')
+  }
+  
+  eventSource.onerror = (error) => {
+    console.error('SSE连接错误:', error)
+  }
+  
+  // 监听 judge_result 事件
+  eventSource.addEventListener('judge_result', (event) => {
+    try {
+      console.log('收到评测结果(SSE):', event.data)
+      const resultVO = JSON.parse(event.data)
+
+      submitResult.value = {
+        status: resultVO.status,
+        submitStatus: resultVO.submitStatus,
+        errMsg: resultVO.errMsg,
+        judgeInfo: resultVO.judgeInfo ? {
+          time: resultVO.judgeInfo.checkPoints?.[0]?.time || 0,
+          memory: resultVO.judgeInfo.checkPoints?.[0]?.memory || 0,
+          message: resultVO.judgeInfo.totalPass !== undefined 
+            ? `通过 ${resultVO.judgeInfo.totalPass}/${resultVO.judgeInfo.total} 个测试用例`
+            : '',
+          checkPoints: resultVO.judgeInfo.checkPoints,
+          totalPass: resultVO.judgeInfo.totalPass,
+          total: resultVO.judgeInfo.total
+        } : undefined
+      }
+    } catch (e) {
+      console.error('解析评测结果失败:', e)
+    }
+  })
+}
 
 const handleCursorChange = () => {
-  // 可以发送光标位置用于实时显示
+  // 光标位置变化已由协同编辑器自动处理
+}
+
+const handleEditorReady = (editor: any) => {
+  // 编辑器准备就绪后，设置用户加入/离开的回调
+  const manager = codeEditorRef.value?.getCollaborativeManager()
+  if (manager) {
+    manager.onUserJoin((userId: number, username: string) => {
+      if (!onlineUsers.value.find(u => u.id === userId)) {
+        onlineUsers.value.push({
+          id: userId,
+          username: username
+        })
+      }
+    })
+
+    manager.onUserLeave((userId: number) => {
+      onlineUsers.value = onlineUsers.value.filter(u => u.id !== userId)
+    })
+
+    // 监听评测结果 (WebSocket)
+    manager.onJudgeResult((message: any) => {
+      console.log('收到评测结果(WS):', message)
+      // 更新结果
+      submitResult.value = {
+        status: message.status,
+        submitStatus: message.submitStatus,
+        errMsg: message.errMsg,
+        judgeInfo: message.judgeInfo ? {
+          time: message.judgeInfo.checkPoints?.[0]?.time || 0,
+          memory: message.judgeInfo.checkPoints?.[0]?.memory || 0,
+          message: message.judgeInfo.totalPass !== undefined 
+            ? `通过 ${message.judgeInfo.totalPass}/${message.judgeInfo.total} 个测试用例`
+            : '',
+          checkPoints: message.judgeInfo.checkPoints,
+          totalPass: message.judgeInfo.totalPass,
+          total: message.judgeInfo.total
+        } : undefined
+      }
+    })
+  }
 }
 
 const handleSubmit = async () => {
@@ -183,6 +283,8 @@ const handleSubmit = async () => {
     // 转换为 SubmitResult 格式
     submitResult.value = {
       status: submitResultVO.status,
+      submitStatus: submitResultVO.submitStatus, // Ensure submitStatus is carried over
+      errMsg: submitResultVO.errMsg, // Ensure errMsg is carried over
       judgeInfo: submitResultVO.judgeInfo ? {
         time: submitResultVO.judgeInfo.checkPoints?.[0]?.time || 0,
         memory: submitResultVO.judgeInfo.checkPoints?.[0]?.memory || 0,
@@ -195,9 +297,7 @@ const handleSubmit = async () => {
       } : undefined
     }
     
-    if (submitResult.value.status === 0 || submitResult.value.status === 1) {
-      pollSubmitResult(problem.value.id)
-    }
+    // 后续判题结果由 SSE 或 WebSocket (onJudgeResult) 推送，不轮询
   } catch (error) {
     console.error('提交失败:', error)
   } finally {
@@ -205,57 +305,54 @@ const handleSubmit = async () => {
   }
 }
 
-const pollSubmitResult = async (questionId: number) => {
-  const maxAttempts = 30
-  let attempts = 0
-  const userId = userStore.user?.id || 1
-  
-  const poll = async () => {
-    if (attempts >= maxAttempts) return
-    
-    try {
-      const res = await problemApi.getSubmitResult(questionId, userId)
-      const submitResultVO = res.data
-      
-      // 转换为 SubmitResult 格式
-      submitResult.value = {
-        status: submitResultVO.status,
-        judgeInfo: submitResultVO.judgeInfo ? {
-          time: submitResultVO.judgeInfo.checkPoints?.[0]?.time || 0,
-          memory: submitResultVO.judgeInfo.checkPoints?.[0]?.memory || 0,
-          message: submitResultVO.judgeInfo.totalPass !== undefined 
-            ? `通过 ${submitResultVO.judgeInfo.totalPass}/${submitResultVO.judgeInfo.total} 个测试用例`
-            : '',
-          checkPoints: submitResultVO.judgeInfo.checkPoints,
-          totalPass: submitResultVO.judgeInfo.totalPass,
-          total: submitResultVO.judgeInfo.total
-        } : undefined
-      }
-      
-      if (submitResult.value.status === 0 || submitResult.value.status === 1) {
-        attempts++
-        setTimeout(poll, 1000)
-      }
-    } catch (error) {
-      console.error('获取判题结果失败:', error)
-    }
-  }
-  
-  poll()
+const getResultAlertType = () => {
+  if (!submitResult.value) return 'info'
+  if (submitResult.value.status === 2) return 'success'
+  if (submitResult.value.status === 3) return 'error'
+  return 'info'
 }
 
-const getStatusText = (status: number) => {
+const getResultDescription = () => {
+  if (!submitResult.value) return ''
+  return submitResult.value.judgeInfo?.message
+}
+
+const getStatusText = (status: number, submitStatus?: string) => {
+  // 如果状态是待判题或判题中，返回对应文本
+  if (status === 0) return '待判题'
+  if (status === 1) return '判题中'
+  
+  // 如果判题完成，优先根据 submitStatus 返回详细状态
+  if (submitStatus) {
+    return getStatusTextBySubmitStatus(submitStatus)
+  }
+  
   const statusMap: Record<number, string> = {
-    0: '待判题',
-    1: '判题中',
     2: '通过',
     3: '失败'
   }
   return statusMap[status] || '未知'
 }
 
+const getStatusTextBySubmitStatus = (submitStatus: string) => {
+  const statusMap: Record<string, string> = {
+    'ACCEPTED': '答案正确',
+    'WA': '答案错误',
+    'TLE': '运行超时',
+    'MLE': '内存超限',
+    'RE': '运行错误',
+    'CE': '编译错误',
+    'OLE': '输出超限'
+  }
+  return statusMap[submitStatus] || '未知状态'
+}
+
 onBeforeUnmount(() => {
-  wsService.disconnect()
+  // 协同编辑器会在组件卸载时自动断开连接
+  if (eventSource) {
+    eventSource.close()
+    console.log('SSE连接已关闭')
+  }
 })
 </script>
 

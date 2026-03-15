@@ -6,7 +6,7 @@ export class WebSocketService {
 
   connect(roomId: string, userId: number) {
     this.roomId = roomId
-    this.socket = io('http://localhost:8080', {
+    this.socket = io(import.meta.env.VITE_WS_BASE_URL || 'http://localhost:8802/api', {
       path: '/ws',
       query: {
         roomId,

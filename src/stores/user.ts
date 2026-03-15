@@ -38,6 +38,7 @@ export const useUserStore = defineStore('user', () => {
       if (typeof data === 'string') {
         setToken(data)
         // 登录只拿到 token，需要获取用户信息
+        await getInfo()
       } else {
         // 如果登录也返回了详情（可选兼容）
         // 假设结构类似 UserInfoDTO 但带 token
